@@ -5,7 +5,32 @@ versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- More built-in mutation rules, used on every run, also without an API key: drop or swap
+  method calls (`.replace`, `.trim`, `.filter`, `startsWith`/`endsWith`, `some`/`every`,
+  `Math.min`/`Math.max`), regex anchors, quantifiers and classes, strings that are compared or
+  matched, array literals, compound assignments, `++`/`--`, and `!x`. On 9 real pull requests
+  they planted 28% more bugs for 16% more time; on unjs/ufo's `withoutBase` security fix they
+  plant the bug the fix closed, where the old rules planted nothing on that line.
+  The step of a `for` loop (`i++`, `i -= 1`) is left alone: turning it around only makes the
+  loop run until the time limit.
+- A result cache across pushes. A mutant's result is reused while its file, the code it and
+  its killing tests import, the tests and the setup are byte-identical; survivors are run again
+  whenever any code changes. `--no-cache` (or `cache: false` in the config or the Action) turns
+  it off. The Action keeps `.mutagate/cache` between pushes to the same pull request.
+
+- `mutagate comment --lines` puts each proven gap (up to 5) as a review comment on its line,
+  with what the test pins and the test in a fold. Later pushes edit the same comments, and a
+  gap that is no longer reported says so. The comment action has a `lines` input, off by
+  default.
+
 ### Changed
+
+- Mutants that run at the same time share the machine's cores (`--maxWorkers` for Vitest and
+  Jest), and their timeout grows to match. Before, on a suite that already used every core,
+  four parallel runs could all time out: on one pull request 13 of 13 did, and the time budget
+  ran out before most mutants ran.
 
 - Every action Mutagate's Action and workflows use is pinned to a commit hash and kept current
   by Dependabot. The Action passes the base branch between steps as a step output instead of

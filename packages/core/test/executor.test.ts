@@ -7,14 +7,46 @@ import {
   baseline,
   classify,
   execute,
+  runLimits,
+  testInvocation,
   withoutReport,
+  type Baseline,
   type MutantResult,
 } from "../src/execute/executor.js";
 import { copiesThatFit, WorkDir } from "../src/execute/workdir.js";
-import { probesFor } from "../src/detect/unchecked.js";
+import { findUnchecked, lineCoverage, probesFor } from "../src/detect/unchecked.js";
 import { ruleMutants } from "../src/mutants/rule.js";
-import { isFileSkip, targetFile } from "../src/target/targeter.js";
+import { isFileSkip, targetFile, type Target } from "../src/target/targeter.js";
 import { fixtureRepo } from "./helpers/fixture-repo.js";
+
+describe("runLimits", () => {
+  it("gives each parallel run its share of the cores and a timeout scaled to match", () => {
+    // Alone: the baseline's own speed, all cores (Phase 4 formula).
+    expect(runLimits(80_000, 1, 4)).toEqual({ timeoutMs: 245_000 });
+    expect(runLimits(1_000, 1, 4)).toEqual({ timeoutMs: 15_000 });
+    // Four at once on four cores: one worker each, so up to four times slower than the
+    // baseline, which used every core (seen on PR #20: every mutant timed out at 3x).
+    expect(runLimits(80_000, 4, 4)).toEqual({ timeoutMs: 965_000, maxWorkers: 1 });
+    expect(runLimits(10_000, 2, 8)).toEqual({ timeoutMs: 65_000, maxWorkers: 4 });
+    // More runs than cores: still at least one worker each.
+    expect(runLimits(10_000, 4, 2)).toEqual({ timeoutMs: 125_000, maxWorkers: 1 });
+  });
+});
+
+describe("testInvocation", () => {
+  it("passes the worker cap, the related file and bail through to the runner", () => {
+    const args = (o: Parameters<typeof testInvocation>[3]) =>
+      testInvocation("jest", "/r", "/t/o.json", o).args;
+    expect(args({ bail: false, maxWorkers: 2 })).toContain("--maxWorkers=2");
+    expect(args({ bail: false }).some((a) => a.startsWith("--maxWorkers"))).toBe(false);
+    expect(args({ bail: false, related: "src/a.ts" })).toEqual(
+      expect.arrayContaining(["--findRelatedTests", "src/a.ts"]),
+    );
+    expect(args({ bail: false, only: "src/a.test.ts" })).toEqual(
+      expect.arrayContaining(["--runTestsByPath", "src/a.test.ts"]),
+    );
+  });
+});
 
 describe("classify", () => {
   const ok = { timedOut: false, exitCode: 1 };
@@ -73,16 +105,19 @@ describe("executor on fixtures/js-simple (real vitest runs)", () => {
   let repo: ReturnType<typeof fixtureRepo>;
   let work: WorkDir;
   let results: MutantResult[];
+  let base: Baseline;
+  let t: Target;
 
   beforeAll(async () => {
     repo = fixtureRepo("js-simple");
     const [file] = await readDiff(repo.dir, "main");
     if (!file) throw new Error("no diff");
     const code = readFileSync(join(repo.dir, file.path), "utf8");
-    const t = targetFile(file.path, code, file.ranges);
-    if (isFileSkip(t)) throw new Error(t.reason);
+    const target = targetFile(file.path, code, file.ranges);
+    if (isFileSkip(target)) throw new Error(target.reason);
+    t = target;
     work = WorkDir.create(repo.dir);
-    const base = await baseline(work, "vitest");
+    base = await baseline(work, "vitest");
     results = await execute(work, ruleMutants(t), new Map([[file.path, code]]), base, {
       runner: "vitest",
       timeBudgetMs: 120_000,
@@ -105,6 +140,33 @@ describe("executor on fixtures/js-simple (real vitest runs)", () => {
       "src/cart.test.js > over limit",
     ]);
   });
+
+  it("measures which changed lines the related tests run, when the baseline brought none", async () => {
+    // Line 3 (the logging call) is arid, so only lines 2 and 4 are probed; both tests run them.
+    const cov = await lineCoverage(work, "vitest", base, [t]);
+    expect(cov.get(t.path)).toEqual({ probed: [2, 4], hit: [2, 4], tests: 2 });
+    expect(await findUnchecked(work, "vitest", base, [{ target: t, survived: 1 }])).toEqual([
+      { file: t.path, survived: 1, linesRun: [2, 4] },
+    ]);
+    // Known coverage is used as given, without another run.
+    const known = new Map([[t.path, { probed: [2, 4], hit: [], tests: 2 }]]);
+    expect(await findUnchecked(work, "vitest", base, [{ target: t, survived: 1 }], known)).toEqual([
+      { file: t.path, survived: 1, linesRun: [] },
+    ]);
+  }, 120_000);
+
+  it("concludes nothing about a file whose probed run did not pass like the baseline", async () => {
+    const extra = join(work.path, "src", "zz-fails.test.js");
+    writeFileSync(
+      extra,
+      'import { expect, test } from "vitest";\nimport { canCheckout } from "./cart.js";\ntest("fails", () => expect(canCheckout(1, 2)).toBe(false));\n',
+    );
+    try {
+      expect((await lineCoverage(work, "vitest", base, [t])).size).toBe(0);
+    } finally {
+      rmSync(extra);
+    }
+  }, 120_000);
 
   it("leaves the work directory and the repository unchanged", () => {
     expect(readFileSync(join(work.path, "src/cart.js"), "utf8")).toBe(

@@ -14,7 +14,11 @@ import {
   DigestSchema,
   digestOf,
   evaluateGate,
+  isFixedLineComment,
+  lineCommentId,
   renderComment,
+  renderFixedLineComment,
+  renderLineComment,
   renderSummary,
   STICKY_MARKER,
   stoppedDigest,
@@ -39,10 +43,10 @@ const HELP = `mutagate ${TOOL_VERSION}
 
 Usage:
   mutagate init [--cwd <dir>]
-  mutagate run [--base <ref>] [--cwd <dir>] [--out <dir>] [--max-mutants <n>] [--no-ai] [--quiet]
+  mutagate run [--base <ref>] [--cwd <dir>] [--out <dir>] [--max-mutants <n>] [--no-ai] [--no-cache] [--quiet]
   mutagate explain <mutantId> [--cwd <dir>] [--out <dir>]
   mutagate ignore <mutantId> --reason "<why>" [--cwd <dir>]
-  mutagate comment --repo <owner/name> [--pr <n>] [--expect-sha <sha>] [--run-url <url>] [--out <dir>]
+  mutagate comment --repo <owner/name> [--pr <n>] [--expect-sha <sha>] [--run-url <url>] [--lines] [--out <dir>]
 
 Plants small bugs in the lines your branch changed since <ref> (default: main, or
 "base" in mutagate.config.json), runs your tests against each, and reports the ones
@@ -57,6 +61,10 @@ means the gate in mutagate.config.json failed; it is off unless configured.
 AI-written mutants run when ANTHROPIC_API_KEY is set, only on functions where rule
 mutants found no gap. --no-ai turns them off.
 
+A mutant's result is reused on the next run while its file, the code it and its tests
+import, the tests and the setup are byte-identical (in .mutagate/cache). --no-cache runs
+every mutant again.
+
 explain shows what the last report knows about one mutant: the change, the result,
 and the proof behind its kill test. ignore records the mutant and your reason in
 mutagate.config.json; later runs report it as Ignored with that reason.
@@ -67,7 +75,9 @@ never overwrites a file.
 
 comment posts or updates one comment on the pull request from <out>/digest.json,
 with GITHUB_TOKEN. --expect-sha refuses unless the pull request's head is that commit
-(use it when the digest comes from a fork's run).
+(use it when the digest comes from a fork's run). --lines also puts each proven gap (up
+to 5) as a review comment on its line, edited on later pushes and marked once the gap
+is no longer reported.
 `;
 
 export type Io = { out: (s: string) => void; err: (s: string) => void };
@@ -84,12 +94,14 @@ export async function main(argv: string[], io: Io): Promise<number> {
         out: { type: "string" },
         "max-mutants": { type: "string" },
         "no-ai": { type: "boolean", default: false },
+        "no-cache": { type: "boolean", default: false },
         quiet: { type: "boolean", default: false },
         reason: { type: "string" },
         repo: { type: "string" },
         pr: { type: "string" },
         "expect-sha": { type: "string" },
         "run-url": { type: "string" },
+        lines: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
         version: { type: "boolean", default: false },
       },
@@ -135,6 +147,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
     });
     base = config.base;
     if (values["no-ai"]) config.ai.enabled = false;
+    if (values["no-cache"]) config.cache = false;
     const { report, sources } = await runPipeline(
       root,
       config,
@@ -319,7 +332,7 @@ const SHA = /^[0-9a-f]{40}$/;
  */
 async function comment(
   outDir: string,
-  v: { repo?: string; pr?: string; "expect-sha"?: string; "run-url"?: string },
+  v: { repo?: string; pr?: string; "expect-sha"?: string; "run-url"?: string; lines?: boolean },
   io: Io,
 ): Promise<number> {
   const fail = (what: string, why: string, fix: string): number => {
@@ -400,6 +413,7 @@ async function comment(
       await gh.createComment(v.repo, pr, body);
       io.out(`Posted the Mutagate comment on #${String(pr)}.`);
     }
+    if (v.lines) await lineComments(gh, v.repo, pr, parsed.data, io);
     return 0;
   } catch (e) {
     if (e instanceof GitHubError) {
@@ -411,6 +425,62 @@ async function comment(
     }
     throw e;
   }
+}
+
+const MAX_LINE_COMMENTS = 5;
+
+/**
+ * Each proven gap (up to 5) as a review comment on its line, found again by its hidden gap id:
+ * edited when it is still reported, marked as no longer reported when it is gone. Only Bot
+ * comments are touched. A comment GitHub refuses (a line outside the diff) is reported and
+ * skipped; the summary comment is already up.
+ */
+async function lineComments(
+  gh: GitHub,
+  repo: string,
+  pr: number,
+  d: Digest,
+  io: Io,
+): Promise<void> {
+  const proven = d.findings.filter((f) => f.kind === "proven").slice(0, MAX_LINE_COMMENTS);
+  const mine = new Map<string, { id: number; body: string }>();
+  for (const c of await gh.reviewComments(repo, pr)) {
+    const id = c.user?.type === "Bot" ? lineCommentId(c.body ?? "") : null;
+    if (id && !mine.has(id)) mine.set(id, { id: c.id, body: c.body ?? "" });
+  }
+  let posted = 0;
+  let updated = 0;
+  let fixed = 0;
+  for (const f of proven) {
+    const body = renderLineComment(f);
+    const old = mine.get(f.id);
+    try {
+      if (!old) {
+        await gh.createReviewComment(repo, pr, {
+          body,
+          commit: d.commit,
+          path: f.file,
+          line: f.line,
+        });
+        posted++;
+      } else if (old.body !== body) {
+        await gh.updateReviewComment(repo, old.id, body);
+        updated++;
+      }
+    } catch (e) {
+      if (!(e instanceof GitHubError) || e.status !== 422) throw e;
+      io.err(`Line comment for ${f.file}:${String(f.line)} not posted: ${e.message}`);
+    }
+  }
+  const now = new Set(proven.map((f) => f.id));
+  for (const [id, c] of mine) {
+    if (now.has(id) || isFixedLineComment(c.body)) continue;
+    await gh.updateReviewComment(repo, c.id, renderFixedLineComment(id, d.commit));
+    fixed++;
+  }
+  io.out(
+    `Line comments: ${String(posted)} posted, ${String(updated)} updated, ${String(fixed)} marked as no longer reported.`,
+  );
 }
 
 function safeJson(text: string): unknown {
