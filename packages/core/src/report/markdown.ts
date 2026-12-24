@@ -8,7 +8,13 @@
  */
 import { z } from "zod";
 import type { KillTestReject } from "../killtest/loop.js";
-import type { Report, SuspectedReason } from "./report.js";
+import {
+  headlineText,
+  neverRan,
+  neverRanNotes,
+  type Report,
+  type SuspectedReason,
+} from "./report.js";
 
 /** GitHub refuses comments over 65,536 characters (research log Q-comments). */
 export const COMMENT_LIMIT = 65536;
@@ -59,6 +65,8 @@ export const DigestSchema = z
     scored: z.number().int().nonnegative(),
     score: z.number().min(0).max(1).nullable(),
     notScored: z.number().int().nonnegative(),
+    /** Planted bugs that never ran (time budget or cap); part of notScored, absent when none. */
+    notRun: z.number().int().positive().optional(),
     findings: z.array(FindingSchema).max(500),
     notes: z.array(str(2000)).max(30),
     gate: GateSchema,
@@ -112,13 +120,36 @@ export type GatePolicy = { failUnder: number | null; failOnProvenGaps: boolean }
 
 const pct = (x: number): string => `${String(Math.floor(x * 1000) / 10)}%`;
 
+/**
+ * Why a run does not meet gate.failUnder, or null when it does. Nobody knows whether the tests
+ * catch a planted bug that never ran, so an incomplete run passes only when it would still meet
+ * the bar with all of those missed.
+ */
+function underBar(report: Report, failUnder: number): string | null {
+  const bar = `under the ${String(failUnder)}% set in gate.failUnder`;
+  if (report.score !== null && report.score * 100 < failUnder)
+    return `mutation score ${pct(report.score)} is ${bar}`;
+  const missing = neverRan(report.results);
+  if (missing.total === 0) return null;
+  const t = report.totals;
+  const caught = t.Killed + t.Timeout;
+  const planted = caught + t.Survived + t.NoCoverage + missing.total;
+  // Multiplied first: 29 / 100 * 100 is just under 29 in floating point.
+  if ((caught * 100) / planted >= failUnder) return null;
+  const raise = [
+    ...(missing.timeBudget > 0 ? ["timeBudgetSeconds"] : []),
+    ...(missing.overCap > 0 ? ["maxMutants"] : []),
+  ].join(" and ");
+  return `${String(missing.total)} of ${String(planted)} planted bugs never ran, so the mutation score could be as low as ${pct(caught / planted)}, ${bar} (raise ${raise} to run them)`;
+}
+
 /** Plan section 9: exit 1 when the configured policy fails. Off unless configured. */
 export function evaluateGate(report: Report, policy: GatePolicy): GateResult {
   const reasons: string[] = [];
-  if (policy.failUnder !== null && report.score !== null && report.score * 100 < policy.failUnder)
-    reasons.push(
-      `mutation score ${pct(report.score)} is under the ${String(policy.failUnder)}% set in gate.failUnder`,
-    );
+  if (policy.failUnder !== null) {
+    const under = underBar(report, policy.failUnder);
+    if (under) reasons.push(under);
+  }
   const proven = report.gaps.filter((g) => g.kind === "proven").length;
   if (policy.failOnProvenGaps && proven > 0)
     reasons.push(
@@ -202,6 +233,7 @@ export function digestOf(
     });
   }
   const t = report.totals;
+  const notRun = neverRan(report.results).total;
   const notes: string[] = [];
   if (!report.ai.enabled)
     notes.push(
@@ -213,10 +245,7 @@ export function digestOf(
   // Only worth saying when there was a gap a test could have been written for.
   if (ktStop && report.gaps.length > 0)
     notes.push(cap(`Generated tests stopped early: ${ktStop}`, 2000));
-  if (report.budget.skipped > 0)
-    notes.push(
-      `${String(report.budget.skipped)} planted bug${report.budget.skipped === 1 ? " was" : "s were"} not run: the time budget ran out.`,
-    );
+  notes.push(...neverRanNotes(report.results));
   for (const u of report.uncollectedTests)
     notes.push(cap(`Test file that never runs: ${u.file}. ${u.reason}`, 2000));
   if (report.flakyTests.length)
@@ -232,6 +261,7 @@ export function digestOf(
     scored: t.Killed + t.Timeout + t.Survived + t.NoCoverage,
     score: report.score,
     notScored: t.CompileError + t.RuntimeError + t.Ignored,
+    ...(notRun > 0 ? { notRun } : {}),
     findings,
     notes: notes.slice(0, 30),
     gate,
@@ -332,17 +362,29 @@ function stoppedBody(stop: NonNullable<Digest["stopped"]>): string[] {
 
 function headline(d: Digest): string {
   if (d.stopped) return STOPPED[d.stopped.kind].title;
-  if (d.scored === 0) return "Mutagate: nothing mutable changed";
-  return `Mutagate: ${String(d.caught)} of ${String(d.scored)} planted bugs caught on the lines this change touched`;
+  return headlineText(d.caught, d.scored, d.notRun ?? 0);
 }
 
 function counts(d: Digest): string {
   const proven = d.findings.filter((f) => f.kind === "proven").length;
   const suspected = d.findings.length - proven;
   const parts = [plural(proven, "proven gap"), plural(suspected, "suspected gap")];
-  if (d.score !== null) parts.push(`score ${pct(d.score)}`);
-  if (d.notScored > 0) parts.push(`${String(d.notScored)} not scored`);
+  const notRun = d.notRun ?? 0;
+  if (d.score !== null)
+    parts.push(`score ${pct(d.score)}${notRun > 0 ? ` of the ${String(d.scored)} checked` : ""}`);
+  // The headline already gives the ones that never ran.
+  const other = d.notScored - notRun;
+  if (other > 0) parts.push(`${String(other)} not scored`);
   return parts.join(" · ");
+}
+
+/** What a run without findings shows, which is less when some planted bugs never ran. */
+function noGaps(d: Digest): string {
+  const notRun = d.notRun ?? 0;
+  if (notRun === 0) return "No gaps found: the tests caught every planted bug they could run.";
+  if (d.scored === 0)
+    return "No planted bug was checked, so this run says nothing about the tests.";
+  return `No gaps found among the ${plural(d.scored, "planted bug")} checked. The ${String(notRun)} that never ran could still show some.`;
 }
 
 function gateBlock(d: Digest): string[] {
@@ -479,7 +521,7 @@ export function renderComment(d: Digest, opts: CommentOptions = {}): string {
     if (gone > 0)
       head.push(
         "",
-        `${plural(gone, "gap")} from the previous push ${gone === 1 ? "is" : "are"} no longer reported.`,
+        `${plural(gone, "gap")} from the previous push ${gone === 1 ? "is" : "are"} no longer reported${d.notRun ? ", but may be among the planted bugs that never ran" : ""}.`,
       );
   }
   const runUrl = opts.runUrl && /^https:\/\/[^\s"<>]+$/.test(opts.runUrl) ? opts.runUrl : undefined;
@@ -503,8 +545,7 @@ export function renderComment(d: Digest, opts: CommentOptions = {}): string {
   tail.push("", footer(d));
 
   let body: string[] = [];
-  if (d.findings.length === 0)
-    body = ["", "No gaps found: the tests caught every planted bug they could run."];
+  if (d.findings.length === 0) body = ["", noGaps(d)];
   else {
     body.push("");
     let size = [...head, ...tail].join("\n").length;
@@ -523,7 +564,7 @@ export function renderSummary(d: Digest): string {
   if (d.stopped)
     return [`## ${headline(d)}`, ...stoppedBody(d.stopped), "", footer(d)].join("\n") + "\n";
   const out = [`## ${headline(d)}`, "", counts(d), ...gateBlock(d)];
-  if (d.findings.length === 0) out.push("", "No gaps found.");
+  if (d.findings.length === 0) out.push("", noGaps(d));
   else {
     out.push("");
     let size = out.join("\n").length;

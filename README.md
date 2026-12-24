@@ -78,8 +78,11 @@ Mutagate is advisory by default: it never fails the build. To make it a gate:
 { "gate": { "failUnder": 70, "failOnProvenGaps": true } }
 ```
 
-`failUnder` is a percentage of planted bugs caught on the changed lines. A run that plants nothing
-never fails it. A failed gate exits 1 and the comment says why.
+`failUnder` is a percentage of planted bugs caught on the changed lines. Planted bugs that never ran,
+because of `timeBudgetSeconds` (default 600) or `maxMutants` (default 60), count as missed here, so
+an incomplete run passes only if it meets the bar anyway. On large pull requests you may need to
+raise both. A run that plants nothing never fails it. `failOnProvenGaps` looks only at gaps the run
+found. A failed gate exits 1 and the comment says why.
 
 ## How it compares
 
@@ -102,7 +105,7 @@ survivors. As of the last check (`docs/research-log.md`), neither writes or prov
 - JavaScript and TypeScript with Vitest or Jest only.
 - On the ten real pull requests of Phase 4, the median run took 21 seconds and the slowest 239.
   Repositories whose related tests take minutes take minutes per planted bug. The time budget
-  stops the run and the report says what was not run.
+  stops the run, and the headline then says how many planted bugs never ran.
 - It runs your tests and model-written test code in a temporary copy of the repository, with
   secrets removed from every process it starts. It is not a sandbox: run it where you would run
   the pull request's tests. Details: [`docs/security.md`](docs/security.md).

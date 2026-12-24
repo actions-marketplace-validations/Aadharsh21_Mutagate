@@ -5,17 +5,22 @@ The builder updates this file at the end of every session. It is the project's m
 ## Current state
 
 - **Phase:** 5b, audit follow-ups (plan v5, `docs/audit-2026-12-22.md`). Phases 0 to 5 are done:
-  v0.1.1 on npm (`mutagate-cli`), the Action at `Aadharsh21/Mutagate@v0`. Release 0.1.2 is
-  merged and waits for the owner's tag. Next after 5b: Phase 6, the real-bug number.
+  v0.1.2 on npm (`mutagate-cli`) since 2026-12-24, the Action at `Aadharsh21/Mutagate@v0`.
+  0.1.3 (#30, #31, #32) is tagged once its release PR merges. Next after 5b: Phase 6, the
+  real-bug number.
 - **Last session:** 2026-12-22, session 8 (continued): merged #20 (rule operators v2), #22
   (dependencies), #23 (result cache), #24 (parallel runs share the cores), #25 (coverage
   floor); #26 (line comments) open.
 - **Tests:** `npm run check` green on a fresh clone (format, lint, type-check, 429 Vitest tests,
   30 study script tests); line coverage 95.3%, held at 90% in CI by `npm run test:coverage`.
+- **Since then (2026-12-24):** planted bugs keep the parentheses around what is left
+  (MethodRemoval, RemoveAwait), and `return !(a || b)` is planted once, not twice.
+- **RemoveStatement (2026-12-24):** a removed statement leaves `{}` where it was the whole body of
+  an `if`, `else`, loop or label, and `;` where the lines around it would otherwise join.
 - **Budget:** about $5 of API credit in total, about $0.60 spent (evals about $0.50, self-use
   runs a few cents each, capped at $0.10).
 - **Default model:** `claude-haiku-5-5` (ADR 0006).
-- **Owner actions open:** push tag `v0.1.2`; decide PR #11 (README); Marketplace listing;
+- **Owner actions open:** decide PR #11 (README); Marketplace listing;
   deprecate the `0.0.0-stage` placeholder on npm; remove the attribution footer that the
   session's GitHub access adds to pull request descriptions (#6 onward).
 - **History:** Actions was blocked by billing from 2026-12-04 until the owner made the
@@ -24,8 +29,7 @@ The builder updates this file at the end of every session. It is the project's m
 
 ### Phase 5b checklist (plan section 10)
 
-- [ ] A. Ship and docs: 0.1.2 prepared (release PR; changelog dated 2026-12-23), tag pushed by
-      the owner; README (#11); [x] fresh-clone `npm run check`.
+- [ ] A. Ship and docs: 0.1.2 released 2026-12-24; README (#11); [x] fresh-clone `npm run check`.
 - [x] B. Workflow hardening: actions pinned to commit hashes, Dependabot, step output instead
       of `GITHUB_ENV`, no persisted credentials, `v0` moved through the API, no cache in the
       release job. `zizmor --offline`: no errors or warnings left.
@@ -110,6 +114,31 @@ The builder updates this file at the end of every session. It is the project's m
 ## Session log
 
 Newest first. One entry per session.
+
+### 2026-12-24 (gate on incomplete runs)
+
+- **Done:** `gate.failUnder` counts planted bugs that never ran (time budget or `maxMutants`) as
+  missed, so an incomplete run passes only if it meets the bar whatever their results. Before,
+  a run that caught 17 of 18 with 95 never run passed a 70% bar, and so did a run where nothing ran.
+- **Verified:** format, lint, type-check, the full Vitest suite and 30 study tests pass. The new
+  tests failed before the fix, and undoing its parts one at a time made tests fail.
+- **Open questions:** a complete run exactly at the bar can fail through rounding when the score
+  is 29/50, 29/100, 57/100 or 58/100 (`score * 100` in `underBar`). `gate.failOnProvenGaps`
+  still looks only at the gaps a run found.
+
+### 2026-12-24 (honest headline)
+
+- **Done:** the headline of the comment, job summary and terminal counts planted bugs that never
+  ran ("checked 18 of 113 planted bugs ...: 17 caught, 95 never ran"). On #20 it said "17 of 18
+  planted bugs caught" and left the 95 to a note near the bottom. Notes give the cause per
+  count; bugs over `maxMutants` and ignored ones used to be blamed on the time budget.
+- **Verified:** format, lint, type-check, all Vitest tests and 30 study tests pass (run in
+  parts). Six new tests failed before the fix; undoing five parts of it one at a time made tests
+  fail.
+- **Self-run on #30 (run 51632720934):** 46 of 53 caught, 3 proven gaps, 4 suspected. All 7 were
+  missing tests, mostly for exactly one bug that never ran; tests added for each.
+- **Open questions:** a line comment whose gap never ran on the next push is still marked "the
+  tests now catch this planted bug, or the line changed".
 
 ### 2026-12-05 (session 6, Phase 5)
 

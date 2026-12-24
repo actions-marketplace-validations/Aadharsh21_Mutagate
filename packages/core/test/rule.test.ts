@@ -1,3 +1,4 @@
+import { parseExpression } from "@babel/parser";
 import { describe, expect, it } from "vitest";
 import { regexEdits, ruleMutants } from "../src/mutants/rule.js";
 import { applyMutant } from "../src/mutants/types.js";
@@ -71,7 +72,7 @@ describe("ruleMutants", () => {
         "4 RemoveAwait await save(s) -> save(s)",
         "5 OptionalChain ?. -> .",
         "6 NegateConditional ready -> !(ready)",
-        "6 RemoveStatement count++; -> ",
+        "6 RemoveStatement count++; -> {}",
         "7 ReturnValue [s, ok, v] -> []",
       ]),
     );
@@ -120,6 +121,55 @@ describe("ruleMutants", () => {
 
   it("is deterministic", () => {
     expect(mutants(CART)).toEqual(mutants(CART));
+  });
+});
+
+describe("RemoveStatement removes only the statement it names", () => {
+  /** The mutated file for removing the call to `foo`, one entry per mutant. */
+  const without = (code: string): string[] =>
+    mutants(code)
+      .filter((m) => m.op === "RemoveStatement" && m.from.includes("foo("))
+      .map((m) => m.out);
+
+  it.each([
+    ["if (ok) foo();\nbar();", "if (ok) {}\nbar();"],
+    ["if (ok) foo();\nelse baz();", "if (ok) {}\nelse baz();"],
+    ["if (ok) foo()\nelse baz()", "if (ok) {}\nelse baz()"],
+    ["if (ok) baz();\nelse foo();\nbar();", "if (ok) baz();\nelse {}\nbar();"],
+    ["if (ok) await foo();\nbar();", "if (ok) {}\nbar();"],
+    ["for (let i = 0; i < 3; i++) foo(i);\nbar();", "for (let i = 0; i < 3; i++) {}\nbar();"],
+    ["for (const x of xs) foo(x);\nbar();", "for (const x of xs) {}\nbar();"],
+    ["for (const x in xs) foo(x);\nbar();", "for (const x in xs) {}\nbar();"],
+    ["while (next()) foo();\nbar();", "while (next()) {}\nbar();"],
+    ["do foo(); while (next());\nbar();", "do {} while (next());\nbar();"],
+    ["here: foo();\nbar();", "here: {}\nbar();"],
+  ])("leaves an empty body, so the next line stays outside: %j", (code, expected) => {
+    expect(without(code)).toEqual([expected]);
+  });
+
+  it.each([
+    ["{ foo(); bar(); }", "{  bar(); }"],
+    ["if (ok) { foo(); }\nbar();", "if (ok) {  }\nbar();"],
+    ["switch (a) {\n  case 1:\n    foo();\n    bar();\n}", null],
+    ["class A {\n  static {\n    foo();\n    bar();\n  }\n}", null],
+  ])("deletes it from a list of statements: %j", (code, expected) => {
+    expect(without(code)).toEqual([expected ?? code.replace("foo();", "")]);
+  });
+
+  it.each([
+    // Style without semicolons: the ; that guards the next line belongs to foo().
+    ["const a = b\nfoo()\n;[1].map(f)", "const a = b\n;[1].map(f)"],
+    ["const a = b\nfoo();\n(c || d).e()", "const a = b\n;\n(c || d).e()"],
+    ["const a = b\nfoo();\n`x`.trim()", "const a = b\n;\n`x`.trim()"],
+    ["const a = b\nfoo();\n/x/.test(c)", "const a = b\n;\n/x/.test(c)"],
+    ["const a = b\nfoo();\n+c", "const a = b\n;\n+c"],
+    ["const a = b\nfoo(); // note\n(c || d).e()", "const a = b\n; // note\n(c || d).e()"],
+    // Found by Mutagate on its own PR #31: a comment further down must not hide the next line.
+    ["const a = b\nfoo();\n(c || d).e()\n// end", "const a = b\n;\n(c || d).e()\n// end"],
+    // A comment is not code that could join the line before.
+    ["const a = b\nfoo();\n/* note */\nc()", "const a = b\n\n/* note */\nc()"],
+  ])("does not join the lines around it: %j", (code, expected) => {
+    expect(without(code)).toEqual([expected]);
   });
 });
 
@@ -288,5 +338,109 @@ describe("ruleMutants v2 operators (plan section 6.3)", () => {
     const got = ops("export const p = (a: boolean, b: boolean, c: boolean) => c || !(a && b);\n");
     const neg = got.find((m) => m.op === "NegateConditional" && m.from === "!(a && b)");
     expect(neg?.to).toBe("(a && b)");
+  });
+});
+
+describe("ruleMutants keeps parentheses that hold an operand together", () => {
+  const outs = (code: string, op: string): string[] =>
+    mutants(code)
+      .filter((m) => m.op === op)
+      .map((m) => m.out);
+
+  /** The syntax tree without positions or parentheses, to compare how two texts group. */
+  const shape = (expression: string): string =>
+    JSON.stringify(
+      parseExpression(expression, { plugins: ["typescript"], sourceType: "module" }),
+      (key, value: unknown) =>
+        /^(start|end|loc|extra|errors|comments|\w+Comments)$/.test(key) ? undefined : value,
+    );
+
+  it("MethodRemoval: (a || b).trim() + s does not become a || b + s", () => {
+    expect(outs('const x = (a || b).trim() + "!";', "MethodRemoval")).toEqual([
+      'const x = (a || b) + "!";',
+    ]);
+    expect(outs('const x = (a ?? b)?.trim() + "!";', "MethodRemoval")).toEqual([
+      'const x = (a ?? b) + "!";',
+    ]);
+    expect(outs("const f = () => ({ a }).slice(1);", "MethodRemoval")).toEqual([
+      "const f = () => ({ a });",
+    ]);
+  });
+
+  it("RemoveAwait: await (a || b) + s does not become a || b + s", () => {
+    expect(outs("const f = async () => await (a || b) + 1;", "RemoveAwait")).toEqual([
+      "const f = async () => (a || b) + 1;",
+    ]);
+    // Without its parentheses this would pass three arguments instead of two.
+    expect(outs("const f = async () => g(await (a, b), 1);", "RemoveAwait")).toEqual([
+      "const f = async () => g((a, b), 1);",
+    ]);
+  });
+
+  it("does not take a parenthesis inside a comment for a real one", () => {
+    expect(outs("const f = async () => [await /*(*/ a];", "RemoveAwait")).toEqual([
+      "const f = async () => [a];",
+    ]);
+    expect(outs("const x = [a /*)*/.trim()];", "MethodRemoval")).toEqual(["const x = [a];"]);
+  });
+
+  it("RemoveAwait on a whole statement adds no leading parenthesis", () => {
+    // Without semicolons, `foo()` followed by a line starting with `(` is a call: foo()(a || b).
+    const code = "async function f() {\n  foo()\n  await (a || b)\n}";
+    expect(outs(code, "RemoveAwait")).toEqual(["async function f() {\n  foo()\n  a || b\n}"]);
+  });
+
+  it("plants one mutant, not two, for return !(a || b)", () => {
+    const got = mutants("function f() {\n  return !(a || b);\n}").map((m) => m.out);
+    expect(got.filter((o) => !o.includes("!"))).toEqual(["function f() {\n  return (a || b);\n}"]);
+  });
+
+  it("groups the same as the original for every operand and surrounding expression", () => {
+    const operands = [
+      "a",
+      "(a || b)",
+      "((a ?? b))",
+      "(a, b)",
+      "(c ? a : b)",
+      "(a + b)",
+      "(a = b)",
+      "(() => a)",
+      "( /* ) */ a || b /* ( */ )",
+      "(a || b).c",
+      "g(a, (b))",
+    ];
+    const contexts = [
+      "_",
+      '_ + "!"',
+      '"!" + _',
+      "g(_, 1)",
+      "_.length",
+      "!_",
+      "[_, 1]",
+      "_ ? 1 : 2",
+    ];
+    const removals: [string, (operand: string) => string][] = [
+      ["MethodRemoval", (o) => `${o}.trim()`],
+      ["MethodRemoval", (o) => `${o}?.trim()`],
+      ["MethodRemoval", (o) => `${o} /* ) */ .trim()`],
+      ["RemoveAwait", (o) => `(await ${o})`],
+      ["RemoveAwait", (o) => `await ${o}`],
+    ];
+    let checked = 0;
+    for (const [op, write] of removals)
+      for (const operand of operands)
+        for (const context of contexts) {
+          const original = context.replace("_", () => write(operand));
+          // `await x.length` awaits x.length, so there the operand is not x alone.
+          if (context === "_.length" && write(operand).startsWith("await")) continue;
+          const got = outs(`const f = async () => [${original}];`, op);
+          expect(got, original).toHaveLength(1);
+          const expected = `async () => [${context.replace("_", () => `(${operand})`)}]`;
+          expect(shape((got[0] ?? "").slice("const f = ".length, -1)), original).toBe(
+            shape(expected),
+          );
+          checked++;
+        }
+    expect(checked).toBe(429);
   });
 });

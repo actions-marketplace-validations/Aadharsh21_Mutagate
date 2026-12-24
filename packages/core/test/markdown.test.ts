@@ -17,6 +17,11 @@ import {
   renderSummary,
   STICKY_MARKER,
   COMMENT_LIMIT,
+  OVER_MUTANT_CAP,
+  score,
+  terminalSummary,
+  TIME_BUDGET_REACHED,
+  totalsOf,
   type Digest,
   type Report,
 } from "../src/index.js";
@@ -292,20 +297,156 @@ describe("digest edges (survivors from running Mutagate on this file)", () => {
     report.gaps = cartReport().gaps.slice(0, 1);
     expect(digestOf(report).notes).toEqual(["Generated tests stopped early: no surviving mutants"]);
   });
-  it("notes skipped bugs and flaky tests, with the right number words", () => {
-    const one = cartReport();
-    one.budget.skipped = 1;
-    one.flakyTests = ["cart > sometimes"];
-    expect(digestOf(one).notes).toEqual([
+  it("notes flaky tests", () => {
+    const report = cartReport();
+    report.flakyTests = ["cart > sometimes"];
+    expect(digestOf(report).notes).toEqual([
       "Rule mutants only: AI mutants were off (no ANTHROPIC_API_KEY).",
-      "1 planted bug was not run: the time budget ran out.",
       "Flaky tests, never counted as catching a bug: cart > sometimes",
     ]);
-    const two = cartReport();
-    two.budget.skipped = 2;
-    two.ai.enabled = true;
-    delete two.ai.offReason;
-    expect(digestOf(two).notes).toEqual(["2 planted bugs were not run: the time budget ran out."]);
+  });
+});
+
+/** The cart report plus planted bugs with status Ignored, one per reason given. */
+function withIgnored(details: string[], over: Partial<Report> = {}): Report {
+  const report = cartReport(over);
+  report.ai.enabled = true;
+  delete report.ai.offReason;
+  const { mutant } = only(report.results);
+  details.forEach((detail, i) => {
+    const id = i.toString(16).padStart(12, "d");
+    report.results.push({ mutant: { ...mutant, id }, status: "Ignored", durationMs: 0, detail });
+  });
+  report.totals = totalsOf(report.results);
+  report.score = score(report.totals);
+  return report;
+}
+const times = (n: number, s: string): string[] => Array.from({ length: n }, () => s);
+
+describe("planted bugs that never ran", () => {
+  const partial =
+    "Mutagate checked 4 of 99 planted bugs on the lines this change touched: 2 caught, 95 never ran";
+
+  it("are in the headline of the comment, the job summary and the terminal", () => {
+    // PR #20: "17 of 18 planted bugs caught" with 95 that never ran in a note near the bottom.
+    const report = withIgnored(times(95, TIME_BUDGET_REACHED), {
+      skipped: { files: [], lines: {}, rejected: {} } as never,
+    });
+    const d = digestOf(report);
+    expect(d.notRun).toBe(95);
+    expect(DigestSchema.parse(JSON.parse(JSON.stringify(d)))).toEqual(d);
+    expect(renderComment(d)).toContain(`### ${partial}\n`);
+    expect(renderSummary(d)).toContain(`## ${partial}\n`);
+    expect(terminalSummary(report).split("\n")[0]).toBe(`${partial}.`);
+  });
+
+  it("are not counted twice, and the score says what it covers", () => {
+    const report = withIgnored([...times(3, TIME_BUDGET_REACHED), "ignored in config: equivalent"]);
+    const c = renderComment(digestOf(report));
+    expect(c).toContain("checked 4 of 7 planted bugs");
+    expect(c).toContain("score 50% of the 4 checked · 1 not scored\n");
+  });
+
+  it("say why, per cause, and leave out bugs a person ignored", () => {
+    const report = withIgnored([
+      ...times(2, TIME_BUDGET_REACHED),
+      OVER_MUTANT_CAP,
+      "ignored in config: equivalent",
+    ]);
+    expect(digestOf(report).notRun).toBe(3);
+    expect(digestOf(report).notes).toEqual([
+      "2 planted bugs never ran: the time budget ran out (timeBudgetSeconds in the config).",
+      "1 planted bug never ran: over the limit of planted bugs per run (maxMutants in the config).",
+    ]);
+  });
+
+  it("leave the usual headline alone when a person ignored the only bugs that did not run", () => {
+    const d = digestOf(withIgnored(["ignored in config: equivalent"]));
+    expect(d.notRun).toBeUndefined();
+    expect(d.notes).toEqual([]);
+    const c = renderComment(d);
+    expect(c).toContain(
+      "### Mutagate: 2 of 4 planted bugs caught on the lines this change touched\n",
+    );
+    expect(c).toContain("score 50% · 1 not scored\n");
+  });
+
+  it("keep a clean result from reading as all clear", () => {
+    const report = withIgnored(times(2, TIME_BUDGET_REACHED), { gaps: [] });
+    for (const out of [renderComment(digestOf(report)), renderSummary(digestOf(report))]) {
+      expect(out).toContain(
+        "No gaps found among the 4 planted bugs checked. The 2 that never ran could still show some.",
+      );
+      expect(out).not.toContain("caught every planted bug");
+    }
+  });
+
+  it("are not called 'nothing mutable changed' when none ran at all", () => {
+    const report = withIgnored(times(3, TIME_BUDGET_REACHED), { gaps: [] });
+    report.results = report.results.filter((r) => r.status === "Ignored");
+    report.totals = totalsOf(report.results);
+    report.score = score(report.totals);
+    for (const out of [renderComment(digestOf(report)), renderSummary(digestOf(report))]) {
+      expect(out).toContain(
+        "Mutagate checked 0 of 3 planted bugs on the lines this change touched: 0 caught, 3 never ran\n",
+      );
+      expect(out).toContain(
+        "No planted bug was checked, so this run says nothing about the tests.",
+      );
+      expect(out).not.toContain("nothing mutable changed");
+      expect(out).not.toContain("No gaps found");
+    }
+  });
+
+  it("change every line when exactly one never ran, for either cause", () => {
+    // Found by Mutagate on #30: no test had a single bug that never ran.
+    const note = {
+      [TIME_BUDGET_REACHED]: "the time budget ran out (timeBudgetSeconds in the config).",
+      [OVER_MUTANT_CAP]: "over the limit of planted bugs per run (maxMutants in the config).",
+    };
+    for (const [cause, why] of Object.entries(note)) {
+      const d = digestOf(withIgnored([cause], { gaps: [] }));
+      expect(d.notRun).toBe(1);
+      expect(d.notes).toEqual([`1 planted bug never ran: ${why}`]);
+      for (const out of [renderComment(d), renderSummary(d)]) {
+        expect(out).toContain("checked 4 of 5 planted bugs");
+        expect(out).toContain("2 caught, 1 never ran\n");
+        // Nothing after the score: the headline already counts the one that never ran.
+        expect(out).toContain("score 50% of the 4 checked\n");
+        expect(out).toContain("No gaps found among the 4 planted bugs checked. The 1 that");
+      }
+    }
+  });
+
+  it("are explained in the terminal, where a timeout counts as caught", () => {
+    const report = withIgnored([TIME_BUDGET_REACHED], {
+      skipped: { files: [], lines: {}, rejected: {} } as never,
+    });
+    only(report.results).status = "Timeout";
+    report.totals = totalsOf(report.results);
+    const text = terminalSummary(report);
+    expect(text).toContain(
+      "checked 4 of 5 planted bugs on the lines this change touched: 3 caught",
+    );
+    expect(text).toContain(
+      "1 planted bug never ran: the time budget ran out (timeBudgetSeconds in the config).",
+    );
+  });
+
+  it("say so when only one bug was checked", () => {
+    const d = { ...digestOf(withIgnored([TIME_BUDGET_REACHED], { gaps: [] })), scored: 1 };
+    expect(renderComment(d)).toContain("No gaps found among the 1 planted bug checked.");
+  });
+
+  it("may include gaps from the last push, so the comment does not suggest they were fixed", () => {
+    const previous = renderComment(digestOf(cartReport()));
+    const now = (details: string[]): string =>
+      renderComment(digestOf(withIgnored(details, { gaps: [] })), { previous });
+    const gone = "2 gaps from the previous push are no longer reported";
+    expect(now([])).toContain(`${gone}.\n`);
+    expect(now([TIME_BUDGET_REACHED])).toContain(
+      `${gone}, but may be among the planted bugs that never ran.\n`,
+    );
   });
 });
 
@@ -335,6 +476,11 @@ describe("gate", () => {
       "2 proven gaps and gate.failOnProvenGaps is on",
     ]);
   });
+  it("a score just under the bar fails", () => {
+    expect(evaluateGate(cartReport(), { failUnder: 50.1, failOnProvenGaps: false }).failed).toBe(
+      true,
+    );
+  });
   it("a score exactly at the bar passes", () => {
     expect(evaluateGate(cartReport(), { failUnder: 50, failOnProvenGaps: false }).failed).toBe(
       false,
@@ -344,6 +490,68 @@ describe("gate", () => {
     expect(
       evaluateGate(cartReport({ score: null }), { failUnder: 90, failOnProvenGaps: false }).failed,
     ).toBe(false);
+  });
+
+  /** The cart report caught 2 of 4; these add planted bugs that did not run. */
+  const failUnder = (percent: number, details: string[]) =>
+    evaluateGate(withIgnored(details), { failUnder: percent, failOnProvenGaps: false });
+
+  it("fails when bugs that never ran could put the score under the bar", () => {
+    // 2 of 4 is 50%, but only 2 of 7 are known to be caught.
+    expect(failUnder(40, times(3, TIME_BUDGET_REACHED))).toEqual({
+      failed: true,
+      reasons: [
+        "3 of 7 planted bugs never ran, so the mutation score could be as low as 28.5%, under the 40% set in gate.failUnder (raise timeBudgetSeconds to run them)",
+      ],
+    });
+  });
+  it("names the setting that stopped the bugs from running", () => {
+    expect(only(failUnder(40, times(3, OVER_MUTANT_CAP)).reasons)).toContain(
+      "(raise maxMutants to",
+    );
+    expect(
+      only(failUnder(40, [...times(2, TIME_BUDGET_REACHED), OVER_MUTANT_CAP]).reasons),
+    ).toContain("(raise timeBudgetSeconds and maxMutants to");
+  });
+  it("passes an incomplete run that meets the bar even if every bug that never ran is missed", () => {
+    // 2 of 5 is exactly 40%.
+    expect(failUnder(40, [TIME_BUDGET_REACHED]).failed).toBe(false);
+    expect(failUnder(40, times(2, TIME_BUDGET_REACHED)).failed).toBe(true);
+    // One bug that never ran: 2 of 5 is just under a 40.1% bar.
+    expect(only(failUnder(40.1, [TIME_BUDGET_REACHED]).reasons)).toContain(
+      "(raise timeBudgetSeconds to",
+    );
+  });
+  it("does not fail a run exactly at the bar through a rounding error", () => {
+    // 29 / 100 * 100 is 28.999999999999996 in floating point.
+    const report = withIgnored(times(71, TIME_BUDGET_REACHED));
+    const { mutant } = only(report.results);
+    report.results = report.results.filter((r) => r.status === "Ignored");
+    // A bug that makes the tests time out is caught too.
+    for (let i = 0; i < 29; i++)
+      report.results.push({ mutant, status: i < 28 ? "Killed" : "Timeout", durationMs: 1 });
+    report.totals = totalsOf(report.results);
+    report.score = score(report.totals);
+    expect(evaluateGate(report, { failUnder: 29, failOnProvenGaps: false }).failed).toBe(false);
+  });
+  it("gives the score itself as the reason when the bugs that ran are already under the bar", () => {
+    expect(failUnder(80, times(3, TIME_BUDGET_REACHED)).reasons).toEqual([
+      "mutation score 50% is under the 80% set in gate.failUnder",
+    ]);
+  });
+  it("does not count bugs a person ignored against the score", () => {
+    expect(failUnder(50, times(5, "ignored in config: equivalent")).failed).toBe(false);
+  });
+  it("fails when bugs were planted and none ran", () => {
+    const report = withIgnored(times(3, TIME_BUDGET_REACHED));
+    report.results = report.results.filter((r) => r.status === "Ignored");
+    report.totals = totalsOf(report.results);
+    report.score = score(report.totals);
+    const at = (percent: number | null) =>
+      evaluateGate(report, { failUnder: percent, failOnProvenGaps: false });
+    expect(only(at(1).reasons)).toContain("3 of 3 planted bugs never ran");
+    expect(at(0).failed).toBe(false);
+    expect(at(null).failed).toBe(false);
   });
 });
 

@@ -307,7 +307,7 @@ Arid heuristics for v1 (config-extensible list): calls on common loggers (`conso
 | LogicalSwap | `&&` to `\|\|` |
 | BooleanLiteral | `true` to `false` |
 | ReturnValue | return `null`, `0`, `""`, empty collection, or negated boolean |
-| RemoveStatement | delete a call statement or assignment |
+| RemoveStatement | delete a call statement or assignment; leaves `{}` when it is the whole body of an `if`, `else`, loop or label |
 | NumericOffByOne | `n` to `n + 1` on literals and loop bounds |
 | RemoveAwait (JS/TS) | drop `await` |
 | OptionalChain (JS/TS) | `a?.b` to `a.b` (one way only: adding `?.` only changes code where the original would already throw, which is rarely worth a test) |
@@ -382,7 +382,7 @@ for each planned mutant (parallel from Phase 4, one work dir each; v0.1 runs the
 
 Result cache (Phase 5b, ADR 0008): a mutant's result is reused on the next push while every input it depends on is byte-identical, checked on read; in CI the cache lives in the Actions cache. Most pushes to an open pull request change little, so most results carry over.
 
-Score: `detected / (detected + undetected)` where detected = Killed + Timeout and undetected = Survived + NoCoverage. If the denominator is 0, score is `null` and the comment says "nothing mutable changed". CompileError, RuntimeError and Ignored are excluded from the score and shown separately.
+Score: `detected / (detected + undetected)` where detected = Killed + Timeout and undetected = Survived + NoCoverage. If the denominator is 0, score is `null` and the comment says "nothing mutable changed". CompileError, RuntimeError and Ignored are excluded from the score and shown separately. When valid mutants never ran (time budget or `maxMutants`), the headline counts them: "checked 18 of 113 planted bugs ...: 17 caught, 95 never ran". `gate.failUnder` counts those as missed, so an incomplete run passes only when it would meet the bar whatever their results.
 
 ### 6.7 Kill-test loop
 
